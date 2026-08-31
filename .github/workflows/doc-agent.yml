@@ -1,0 +1,102 @@
+name: doc-agent
+
+# Agent uruchamia się na każdym PR. Domyślnie tylko PROPONUJE zmianę
+# (komentarz z patchem) - człowiek zostaje w pętli decyzyjnej.
+# Dopięcie etykiety `docs:auto` do PR-a przełącza go w tryb `apply`:
+# agent commituje aktualizację README na branch PR-a.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  # Nowy push unieważnia poprzedni przebieg - nie płacimy za nieaktualny stan.
+  group: doc-agent-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Potrzebujemy historii, żeby policzyć diff względem bazy PR-a.
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.ref }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # Cache decyzji agenta: rerun tego samego PR-a nie kosztuje tokenów.
+      - uses: actions/cache@v4
+        with:
+          path: .docagent-cache
+          key: docagent-${{ github.event.pull_request.number }}-${{ github.sha }}
+          restore-keys: |
+            docagent-${{ github.event.pull_request.number }}-
+
+      - name: docagent (propose)
+        if: ${{ !contains(github.event.pull_request.labels.*.name, 'docs:auto') }}
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          python -m docagent run \
+            --repo . \
+            --base "origin/${{ github.event.pull_request.base.ref }}" \
+            --mode propose \
+            --comment-file comment.md
+
+      - name: Komentarz w PR
+        if: ${{ hashFiles('comment.md') != '' && !contains(github.event.pull_request.labels.*.name, 'docs:auto') }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          # "Sticky comment": aktualizujemy istniejący wpis agenta,
+          # zamiast zasypywać PR nowymi komentarzami przy każdym pushu.
+          id=$(gh api "repos/${{ github.repository }}/issues/$PR/comments" \
+                --jq '.[] | select(.body | startswith("### 📝 docagent") or startswith("### 📗 docagent")) | .id' \
+                | head -n1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/${{ github.repository }}/issues/comments/$id" \
+              -F body=@comment.md
+          else
+            gh pr comment "$PR" --body-file comment.md
+          fi
+
+      - name: docagent (apply - etykieta docs:auto)
+        if: ${{ contains(github.event.pull_request.labels.*.name, 'docs:auto') }}
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          python -m docagent run \
+            --repo . \
+            --base "origin/${{ github.event.pull_request.base.ref }}" \
+            --mode apply
+          if ! git diff --quiet -- README.md; then
+            git config user.name  "doc-agent[bot]"
+            git config user.email "doc-agent@users.noreply.github.com"
+            git add README.md
+            git commit -m "docs: aktualizacja README (doc-agent)"
+            git push
+          fi
+
+      - name: Metryki jako artefakt
+        if: always()
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          python -m docagent run --repo . \
+            --base "origin/${{ github.event.pull_request.base.ref }}" \
+            --json > docagent-metrics.json || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: docagent-metrics
+          path: docagent-metrics.json

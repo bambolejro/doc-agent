@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.docagent-cache/
+comment.md
+docagent-metrics.json
+
+# repozytoria demo są generowane skryptami (py demo/make_sample_repo.py)
+demo/sample-repo/
+demo/scaled-repo/
